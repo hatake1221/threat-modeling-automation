@@ -26,6 +26,100 @@ O projeto opera **100% localmente e sem dependências externas em Python** (apen
 
 ---
 
+## Exemplo Visual: Arquitetura e Resultado da Análise
+
+Abaixo está um exemplo real incluído no repositório ([`diagrams/ecommerce_dfd.drawio`](diagrams/ecommerce_dfd.drawio) → [`diagrams/ecommerce_dfd_anotado.drawio`](diagrams/ecommerce_dfd_anotado.drawio)) mostrando uma arquitetura de **E-Commerce com Checkout Pix e Cartão** e a modelagem gerada no padrão **`michenriksen/drawio-threatmodeling`**.
+
+### 1. Arquitetura de Entrada (DFD + Trust Boundaries)
+
+```mermaid
+flowchart LR
+    subgraph B1["Trust Boundary: Zona Externa (Internet Pública)"]
+        USER["Cliente E-Commerce\n(Browser / App Mobile)"]
+    end
+
+    subgraph B2["Trust Boundary: Zona DMZ / Borda Segura (Ingress)"]
+        APIGW(("API Gateway & WAF\nRate Limit & TLS"))
+        AUTH(("Auth Service\nOAuth2 / JWT"))
+    end
+
+    subgraph B3["Trust Boundary: Rede Privada Backend (VPC Segura)"]
+        ORDER(("Order Service\nGestão de Pedidos"))
+        PAY(("Payment Service\nCheckout & Pix"))
+        CAT(("Catalog Service\nProdutos & Estoque"))
+        PG[("PostgreSQL DB\nPedidos & Clientes")]
+        REDIS[("Redis Cluster\nCache & Idempotência")]
+        MONGO[("MongoDB\nCatálogo de Produtos")]
+    end
+
+    subgraph B4["Trust Boundary: Provedor Externo (Gateway / BACEN)"]
+        ACQ["Gateway Adquirente\n(Rede Bancária / Pix)"]
+    end
+
+    USER -->|"HTTPS POST /login & /checkout"| APIGW
+    APIGW -->|"Validação JWT"| AUTH
+    APIGW -->|"gRPC /createOrder"| ORDER
+    APIGW -->|"gRPC /getProducts"| CAT
+    ORDER -->|"SQL Insert"| PG
+    ORDER -->|"gRPC /processPayment"| PAY
+    PAY -->|"TCP / Idempotência"| REDIS
+    PAY -->|"HTTPS mTLS (Transação Pix)"| ACQ
+    CAT -->|"TCP Query (Estoque)"| MONGO
+
+    style B1 fill:none,stroke:#FF3333,stroke-width:2px,stroke-dasharray: 5 5
+    style B2 fill:none,stroke:#FF3333,stroke-width:2px,stroke-dasharray: 5 5
+    style B3 fill:none,stroke:#FF3333,stroke-width:2px,stroke-dasharray: 5 5
+    style B4 fill:none,stroke:#FF3333,stroke-width:2px,stroke-dasharray: 5 5
+```
+
+> **Fluxos críticos detectados automaticamente (cruzando fronteiras de confiança):**
+> `Cliente E-Commerce ➔ API Gateway & WAF` | `API Gateway & WAF ➔ Order Service` | `API Gateway & WAF ➔ Catalog Service` | `Payment Service ➔ Gateway Adquirente`
+
+---
+
+### 2. Resultado Gerado pelo Qwen 14B (Padrão `michenriksen`)
+
+Ao executar a análise, a automação injeta no `.drawio` os labels **`TA01`**, **`A01`**, **`C01`** e badges **`⚠`** diretamente sobre os componentes, além das quatro tabelas abaixo logo abaixo do diagrama (e gera o relatório completo em `docs/`):
+
+#### 🎯 Threat Actors (`TA`)
+| ID | Description | Componentes Associados |
+| :--- | :--- | :--- |
+| **`TA01`** | Atacante Externo / Botnet tentando *credential stuffing* e abuso de API | `Cliente E-Commerce`, `API Gateway` |
+| **`TA02`** | Atacante MitM interceptando tráfego ou manipulando tokens JWT | `API Gateway`, `Auth Service` |
+| **`TA03`** | Fraudador explorando *replay* ou alteração de valor no checkout Pix | `Order Service`, `Payment Service` |
+| **`TA04`** | Parceiro externo comprometido enviando *webhooks* falsos de pagamento | `Gateway Adquirente` |
+
+#### 💎 Assets (`A`)
+| ID | Description | Componentes Associados |
+| :--- | :--- | :--- |
+| **`A01`** | Credenciais de clientes e tokens OAuth2/JWT | `Auth Service`, `API Gateway` |
+| **`A02`** | Dados pessoais (PII) e histórico de pedidos (LGPD) | `PostgreSQL DB`, `Order Service` |
+| **`A03`** | Chaves de idempotência e estado transacional Pix | `Redis Cluster`, `Payment Service` |
+| **`A04`** | Integridade do catálogo, preços e estoque de produtos | `Catalog Service`, `MongoDB` |
+
+#### 🛡️ Security Controls (`C`)
+| ID | Description | Componentes Associados |
+| :--- | :--- | :--- |
+| **`C01`** | WAF, Rate Limiting e TLS 1.3 no API Gateway | `API Gateway` |
+| **`C02`** | JWT RS256 com expiração curta e validação estrita de *claims* | `Auth Service` |
+| **`C03`** | Chave de idempotência atômica no Redis e validação *server-side* de preço | `Payment Service`, `Redis Cluster` |
+| **`C04`** | Autenticação mTLS e assinatura HMAC na integração com Gateway Pix | `Payment Service`, `Gateway Adquirente` |
+
+#### 📊 Matriz STRIDE (`THR`)
+| ID | Categoria STRIDE | Componente | Severidade | Ameaça / Cenário Mapeado | Mitigação Recomendada |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| **THR-001** | **Spoofing** | `API Gateway` | 🟠 **Alta** | Falsificação de token JWT por algoritmo `none` ou chave fraca | Validar assinatura RS256/EdDSA, `iss`, `aud` e expiração curta |
+| **THR-002** | **Spoofing** | `Auth Service` | 🔴 **Crítica** | *Credential stuffing* e força bruta no endpoint de login | Rate limiting por IP/conta, MFA e bloqueio adaptativo |
+| **THR-003** | **Tampering** | `Order Service` | 🔴 **Crítica** | Manipulação de preço ou quantidade no payload do pedido | Recalcular preços no servidor consultando o `Catalog Service` |
+| **THR-004** | **Tampering** | `Payment Service` | 🟠 **Alta** | *Replay* de requisição Pix gerando cobrança ou liberação duplicada | Exigir `Idempotency-Key` com lock atômico no Redis e mTLS |
+| **THR-005** | **Information Disclosure** | `PostgreSQL DB` | 🟠 **Alta** | Exposição de dados PII por SQL Injection ou backup sem criptografia | Queries parametrizadas, criptografia AES-256 e menor privilégio |
+| **THR-006** | **Denial of Service** | `Redis Cluster` | 🟡 **Média** | Esgotamento de memória por chaves sem TTL ou *cache poisoning* | Definir TTL obrigatório, ACLs Redis e política `maxmemory` |
+| **THR-007** | **Repudiation** | `Gateway Adquirente` | 🟠 **Alta** | Falsificação ou repúdio de callback/webhook de confirmação Pix | Validar assinatura HMAC do webhook, mTLS e auditoria imutável |
+
+> Para abrir o resultado final diretamente no Draw.io com as cores, sombras e stencils da biblioteca, abra [`diagrams/ecommerce_dfd_anotado.drawio`](diagrams/ecommerce_dfd_anotado.drawio).
+
+---
+
 ## Pré-requisitos
 
 1. **Python 3.10+** (zero pacotes `pip` necessários — usa apenas `stdlib`).
